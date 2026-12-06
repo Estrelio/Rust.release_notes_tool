@@ -10,6 +10,8 @@ use reqwest::Url;
 
 use release_notes_tool::claude::ClaudeClient;
 use release_notes_tool::cli::{Cli, SubCommands};
+use release_notes_tool::credentials::{self, CredentialsLookup};
+use release_notes_tool::error_chain::describe_causes;
 use release_notes_tool::git_log;
 use release_notes_tool::release_notes::{self, NotesSource, ReleaseNotes};
 
@@ -65,19 +67,37 @@ async fn generate(
         count = commits.len()
     );
 
-    let claude = create_claude_client();
+    // An empty release needs no request, so it does not spend the identity token either.
+    let claude = match commits.is_empty() {
+        true => None,
+        false => create_claude_client().await,
+    };
     let notes = release_notes::generate(&commits, claude.as_ref()).await;
     write_notes(&notes, output)?;
     report_source(&notes, output.is_some());
     Ok(())
 }
 
-/// The API key is read from `ANTHROPIC_API_KEY` only, so it never appears in a command line.
-fn create_claude_client() -> Option<ClaudeClient> {
-    let api_key = match std::env::var("ANTHROPIC_API_KEY") {
-        Ok(api_key) if !api_key.trim().is_empty() => api_key,
-        _ => {
-            log::warn!("ANTHROPIC_API_KEY is not set, so Claude will not write the release notes.");
+/// Credentials come from the environment only (see `credentials::read_credentials`), so they
+/// never appear in a command line.
+async fn create_claude_client() -> Option<ClaudeClient> {
+    let credentials = match credentials::read_credentials(|name| std::env::var(name).ok()) {
+        CredentialsLookup::Found(credentials) => credentials,
+        CredentialsLookup::Missing => {
+            log::warn!(
+                "No Claude API credentials are set (ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or \
+                 ANTHROPIC_FEDERATION_RULE_ID with ANTHROPIC_ORGANIZATION_ID and \
+                 ANTHROPIC_IDENTITY_TOKEN or ANTHROPIC_IDENTITY_TOKEN_FILE), so Claude will not \
+                 write the release notes."
+            );
+            return None;
+        }
+        CredentialsLookup::IncompleteFederation { missing } => {
+            log::warn!(
+                "Workload Identity Federation is set up without {missing}, so Claude will not write \
+                 the release notes.",
+                missing = missing.join(", ")
+            );
             return None;
         }
     };
@@ -95,10 +115,13 @@ fn create_claude_client() -> Option<ClaudeClient> {
         }
     };
 
-    match ClaudeClient::new(&base_url, api_key, REQUEST_TIMEOUT) {
+    match ClaudeClient::connect(&base_url, credentials, REQUEST_TIMEOUT).await {
         Ok(client) => Some(client),
         Err(error) => {
-            log::warn!("{error}, so Claude will not write the release notes.");
+            log::warn!(
+                "{error}{causes}, so Claude will not write the release notes.",
+                causes = describe_causes(&error)
+            );
             None
         }
     }

@@ -17,8 +17,9 @@ pub struct Cli {
 pub enum SubCommands {
     /// Write release notes for the commits in `<from>..<to>`.
     ///
-    /// Claude writes them when `ANTHROPIC_API_KEY` is set and the request succeeds. Otherwise the
-    /// notes are one `• <subject>` line per commit, and the command still succeeds.
+    /// Claude writes them when Claude API credentials are set (an API key, an OAuth token, or
+    /// Workload Identity Federation; see the README) and the request succeeds. Otherwise the notes
+    /// are one `• <subject>` line per commit, and the command still succeeds.
     Generate {
         /// The revision the release starts after, usually the previous release tag.
         #[clap(long)]

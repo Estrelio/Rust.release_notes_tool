@@ -9,6 +9,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use release_notes_tool::claude::{ClaudeClient, MODEL};
+use release_notes_tool::credentials::{Credentials, Federation, IdentityToken};
 use release_notes_tool::git_log::{self, Commit};
 use release_notes_tool::release_notes::{self, NotesSource};
 
@@ -76,9 +77,11 @@ fn release_commits() -> Vec<Commit> {
     git_log::read_commits(repository.path(), "v1.0.0", "v1.1.0").expect("commits")
 }
 
-fn client(server: &MockServer, timeout: Duration) -> ClaudeClient {
+async fn client(server: &MockServer, timeout: Duration) -> ClaudeClient {
     let base_url = Url::parse(&server.uri()).expect("mock URL");
-    ClaudeClient::new(&base_url, API_KEY.to_owned(), timeout).expect("client")
+    ClaudeClient::connect(&base_url, Credentials::ApiKey(API_KEY.to_owned()), timeout)
+        .await
+        .expect("client")
 }
 
 fn message(stop_reason: &str, content: Value) -> ResponseTemplate {
@@ -131,7 +134,7 @@ async fn uses_claudes_notes_and_sends_haiku_a_low_effort_request() {
 
     let notes = release_notes::generate(
         &release_commits(),
-        Some(&client(&server, Duration::from_secs(5))),
+        Some(&client(&server, Duration::from_secs(5)).await),
     )
     .await;
 
@@ -164,7 +167,7 @@ async fn falls_back_to_the_commit_list_when_billing_fails() {
 
     let notes = release_notes::generate(
         &release_commits(),
-        Some(&client(&server, Duration::from_secs(5))),
+        Some(&client(&server, Duration::from_secs(5)).await),
     )
     .await;
 
@@ -183,7 +186,7 @@ async fn falls_back_on_any_other_client_error_without_retrying() {
 
     let notes = release_notes::generate(
         &release_commits(),
-        Some(&client(&server, Duration::from_secs(5))),
+        Some(&client(&server, Duration::from_secs(5)).await),
     )
     .await;
 
@@ -208,7 +211,7 @@ async fn retries_a_rate_limit_and_then_uses_claudes_notes() {
 
     let notes = release_notes::generate(
         &release_commits(),
-        Some(&client(&server, Duration::from_secs(5))),
+        Some(&client(&server, Duration::from_secs(5)).await),
     )
     .await;
 
@@ -227,7 +230,7 @@ async fn falls_back_after_three_server_errors() {
 
     let notes = release_notes::generate(
         &release_commits(),
-        Some(&client(&server, Duration::from_secs(5))),
+        Some(&client(&server, Duration::from_secs(5)).await),
     )
     .await;
 
@@ -248,7 +251,7 @@ async fn falls_back_when_every_request_times_out() {
 
     let notes = release_notes::generate(
         &release_commits(),
-        Some(&client(&server, Duration::from_millis(200))),
+        Some(&client(&server, Duration::from_millis(200)).await),
     )
     .await;
 
@@ -279,7 +282,7 @@ async fn falls_back_when_claude_refuses_runs_out_of_tokens_or_writes_nothing() {
 
         let notes = release_notes::generate(
             &release_commits(),
-            Some(&client(&server, Duration::from_secs(5))),
+            Some(&client(&server, Duration::from_secs(5)).await),
         )
         .await;
 
@@ -309,7 +312,8 @@ async fn sends_no_request_for_an_empty_release() {
         .mount(&server)
         .await;
 
-    let notes = release_notes::generate(&[], Some(&client(&server, Duration::from_secs(5)))).await;
+    let notes =
+        release_notes::generate(&[], Some(&client(&server, Duration::from_secs(5)).await)).await;
 
     assert_eq!(notes.source, NotesSource::CommitList);
     assert_eq!(notes.text, "");
@@ -327,7 +331,12 @@ fn run_binary(
         .arg("-C")
         .arg(repository)
         .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("ANTHROPIC_BASE_URL")
+        .env_remove("ANTHROPIC_FEDERATION_RULE_ID")
+        .env_remove("ANTHROPIC_ORGANIZATION_ID")
+        .env_remove("ANTHROPIC_IDENTITY_TOKEN")
+        .env_remove("ANTHROPIC_IDENTITY_TOKEN_FILE")
         .env("GITHUB_ACTIONS", "true");
     for (key, value) in environment {
         command.env(key, value);
@@ -348,7 +357,7 @@ fn the_command_succeeds_with_the_commit_list_and_a_warning_when_no_key_is_set() 
         format!("{COMMIT_LIST}\n")
     );
     assert!(String::from_utf8_lossy(&result.stdout).starts_with("::warning title=Release notes::"));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("ANTHROPIC_API_KEY is not set"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("No Claude API credentials are set"));
 }
 
 #[tokio::test]
@@ -407,4 +416,221 @@ fn the_command_fails_for_a_range_git_cannot_read() {
 
     assert!(!result.status.success());
     assert!(!output.exists());
+}
+
+const ACCESS_TOKEN: &str = "sk-ant-oat01-test";
+const IDENTITY_TOKEN: &str = "header.payload.signature";
+
+fn federation(identity_token: IdentityToken) -> Credentials {
+    Credentials::Federation(Federation {
+        rule_id: "fdrl_test".to_owned(),
+        organization_id: "org-uuid".to_owned(),
+        identity_token,
+        service_account_id: None,
+        workspace_id: Some("wrkspc_test".to_owned()),
+    })
+}
+
+#[tokio::test]
+async fn exchanges_the_identity_token_once_and_sends_the_access_token_as_a_bearer() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": ACCESS_TOKEN,
+            "token_type": "Bearer",
+            "expires_in": 600,
+            "scope": "workspace:developer"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header(
+            "authorization",
+            format!("Bearer {ACCESS_TOKEN}").as_str(),
+        ))
+        .respond_with(message(
+            "end_turn",
+            json!([{"type": "text", "text": "Fixes\n• Fixed it (#2)"}]),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let directory = TempDir::new().unwrap();
+    let token_file = directory.path().join("identity-token");
+    std::fs::write(&token_file, format!("{IDENTITY_TOKEN}\n")).unwrap();
+    let base_url = Url::parse(&server.uri()).unwrap();
+
+    let client = ClaudeClient::connect(
+        &base_url,
+        federation(IdentityToken::File(token_file)),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("client");
+    let notes = release_notes::generate(&release_commits(), Some(&client)).await;
+
+    assert_eq!(notes.source, NotesSource::Claude);
+    let requests = received_requests(&server).await;
+    let exchange: Value = requests[0].body_json().unwrap();
+    assert_eq!(
+        exchange,
+        json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": IDENTITY_TOKEN,
+            "federation_rule_id": "fdrl_test",
+            "organization_id": "org-uuid",
+            "workspace_id": "wrkspc_test"
+        })
+    );
+    assert!(requests[1].headers.get("x-api-key").is_none());
+}
+
+#[tokio::test]
+async fn reports_a_rejected_identity_token_without_retrying() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "no rule matched"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let base_url = Url::parse(&server.uri()).unwrap();
+
+    let error = ClaudeClient::connect(
+        &base_url,
+        federation(IdentityToken::Value(IDENTITY_TOKEN.to_owned())),
+        Duration::from_secs(5),
+    )
+    .await
+    .err()
+    .expect("the exchange fails");
+
+    assert_eq!(
+        error.to_string(),
+        "the identity token exchange responded with HTTP 401 Unauthorized, invalid_grant: no rule matched"
+    );
+}
+
+#[tokio::test]
+async fn reports_a_missing_identity_token_file_without_a_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(error(500, "api_error"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let base_url = Url::parse(&server.uri()).unwrap();
+
+    let result = ClaudeClient::connect(
+        &base_url,
+        federation(IdentityToken::File("/nonexistent/identity-token".into())),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn sends_an_auth_token_as_a_bearer() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("authorization", "Bearer local-oauth-token"))
+        .respond_with(message(
+            "end_turn",
+            json!([{"type": "text", "text": "Fixes\n• Fixed it (#2)"}]),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let base_url = Url::parse(&server.uri()).unwrap();
+
+    let client = ClaudeClient::connect(
+        &base_url,
+        Credentials::AuthToken("local-oauth-token".to_owned()),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("client");
+    let notes = release_notes::generate(&release_commits(), Some(&client)).await;
+
+    assert_eq!(notes.source, NotesSource::Claude);
+}
+
+#[tokio::test]
+async fn the_command_falls_back_when_the_identity_token_is_rejected() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/oauth/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(error(500, "api_error"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let repository = release_repository();
+    let output = repository.path().join("notes.txt");
+    let base_url = server.uri();
+
+    let result = tokio::task::spawn_blocking({
+        let repository = repository.path().to_owned();
+        let output = output.clone();
+        move || {
+            run_binary(
+                &repository,
+                &output,
+                &[
+                    ("ANTHROPIC_BASE_URL", &base_url),
+                    ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_test"),
+                    ("ANTHROPIC_ORGANIZATION_ID", "org-uuid"),
+                    ("ANTHROPIC_IDENTITY_TOKEN", IDENTITY_TOKEN),
+                ],
+            )
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(result.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        format!("{COMMIT_LIST}\n")
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains(
+            "the identity token exchange responded with HTTP 400 Bad Request, invalid_grant"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_command_names_the_missing_federation_variables() {
+    let repository = release_repository();
+    let output = repository.path().join("notes.txt");
+
+    let result = run_binary(
+        repository.path(),
+        &output,
+        &[("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_test")],
+    );
+
+    assert!(result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("Workload Identity Federation is set up without ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_IDENTITY_TOKEN or ANTHROPIC_IDENTITY_TOKEN_FILE"),
+        "{stderr}"
+    );
 }

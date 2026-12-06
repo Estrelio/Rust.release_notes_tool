@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -5,6 +6,7 @@ use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::credentials::{Credentials, Federation, IdentityToken};
 use crate::git_log::Commit;
 use crate::prompt;
 
@@ -16,14 +18,38 @@ const MAX_TOKENS: u32 = 8000;
 const MAX_RETRIES: u32 = 2;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const ERROR_BODY_PREVIEW_LENGTH: usize = 500;
+const JWT_BEARER_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 #[derive(Debug, Error)]
 pub enum ClaudeError {
-    #[error("the Messages API URL could not be built from {base_url}")]
+    #[error("the Claude API URLs could not be built from {base_url}")]
     InvalidBaseUrl { base_url: Url },
 
     #[error("the HTTP client could not be created")]
     Client(#[source] reqwest::Error),
+
+    #[error("the identity token file {path} could not be read")]
+    IdentityTokenFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("the identity token file {path} is empty")]
+    EmptyIdentityTokenFile { path: PathBuf },
+
+    #[error("the request to exchange the identity token failed")]
+    TokenExchangeTransport(#[source] reqwest::Error),
+
+    #[error("the identity token exchange responded with HTTP {status}, {error_type}: {message}")]
+    TokenExchangeStatus {
+        status: StatusCode,
+        error_type: String,
+        message: String,
+    },
+
+    #[error("the identity token exchange response could not be read")]
+    TokenExchangeDecode(#[source] reqwest::Error),
 
     #[error("the request to the Messages API failed after {attempts} attempts")]
     Transport {
@@ -123,24 +149,69 @@ struct ErrorDetail {
     message: String,
 }
 
+/// An OAuth error body (RFC 6749 section 5.2), which the token endpoint may return.
+#[derive(Deserialize)]
+struct OAuthErrorResponse {
+    error: String,
+    error_description: Option<String>,
+}
+
+/// The `jwt-bearer` grant request of Workload Identity Federation (RFC 7523).
+#[derive(Serialize)]
+struct TokenRequest<'a> {
+    grant_type: &'a str,
+    assertion: &'a str,
+    federation_rule_id: &'a str,
+    organization_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+}
+
+/// How each Messages API request is authenticated.
+enum RequestAuth {
+    ApiKey(String),
+    Bearer(String),
+}
+
 /// Calls the Claude Messages API over HTTP. There is no official Anthropic SDK for Rust.
 pub struct ClaudeClient {
     http: reqwest::Client,
     messages_url: Url,
-    api_key: String,
+    auth: RequestAuth,
 }
 
 impl ClaudeClient {
-    pub fn new(base_url: &Url, api_key: String, timeout: Duration) -> Result<Self, ClaudeError> {
-        let messages_url = build_messages_url(base_url)?;
+    /// Creates a client for `credentials`. With Workload Identity Federation, it exchanges the
+    /// identity token for an access token first, once: the token outlives a release's requests.
+    pub async fn connect(
+        base_url: &Url,
+        credentials: Credentials,
+        timeout: Duration,
+    ) -> Result<Self, ClaudeError> {
+        let messages_url = build_api_url(base_url, ["v1", "messages"])?;
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .build()
             .map_err(ClaudeError::Client)?;
+        let auth = match credentials {
+            Credentials::ApiKey(api_key) => RequestAuth::ApiKey(api_key),
+            Credentials::AuthToken(token) => RequestAuth::Bearer(token),
+            Credentials::Federation(federation) => {
+                let token_url = build_api_url(base_url, ["v1", "oauth", "token"])?;
+                RequestAuth::Bearer(exchange_identity_token(&http, token_url, &federation).await?)
+            }
+        };
         Ok(Self {
             http,
             messages_url,
-            api_key,
+            auth,
         })
     }
 
@@ -170,14 +241,17 @@ impl ClaudeClient {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let result = self
+            let builder = self
                 .http
                 .post(self.messages_url.clone())
-                .header("x-api-key", &self.api_key)
                 .header("anthropic-version", API_VERSION)
-                .json(request)
-                .send()
-                .await;
+                .json(request);
+            let result = match &self.auth {
+                RequestAuth::ApiKey(api_key) => builder.header("x-api-key", api_key),
+                RequestAuth::Bearer(token) => builder.bearer_auth(token),
+            }
+            .send()
+            .await;
             let can_retry = attempt <= MAX_RETRIES;
             match result {
                 Ok(response) if response.status().is_success() => return Ok(response),
@@ -210,16 +284,73 @@ impl ClaudeClient {
     }
 }
 
-fn build_messages_url(base_url: &Url) -> Result<Url, ClaudeError> {
-    let mut messages_url = base_url.clone();
-    messages_url
-        .path_segments_mut()
+fn build_api_url<const N: usize>(base_url: &Url, segments: [&str; N]) -> Result<Url, ClaudeError> {
+    let mut url = base_url.clone();
+    url.path_segments_mut()
         .map_err(|_| ClaudeError::InvalidBaseUrl {
             base_url: base_url.clone(),
         })?
         .pop_if_empty()
-        .extend(["v1", "messages"]);
-    Ok(messages_url)
+        .extend(segments);
+    Ok(url)
+}
+
+/// Exchanges the CI provider's identity token for a short-lived access token. It is not retried:
+/// an identity token with a `jti` claim can be exchanged only once.
+async fn exchange_identity_token(
+    http: &reqwest::Client,
+    token_url: Url,
+    federation: &Federation,
+) -> Result<String, ClaudeError> {
+    let assertion = read_identity_token(&federation.identity_token)?;
+    let request = TokenRequest {
+        grant_type: JWT_BEARER_GRANT_TYPE,
+        assertion: &assertion,
+        federation_rule_id: &federation.rule_id,
+        organization_id: &federation.organization_id,
+        service_account_id: federation.service_account_id.as_deref(),
+        workspace_id: federation.workspace_id.as_deref(),
+    };
+    let response = http
+        .post(token_url)
+        .json(&request)
+        .send()
+        .await
+        .map_err(ClaudeError::TokenExchangeTransport)?;
+
+    if !response.status().is_success() {
+        let (status, error_type, message) = read_error_detail(response).await;
+        return Err(ClaudeError::TokenExchangeStatus {
+            status,
+            error_type,
+            message,
+        });
+    }
+
+    let token: TokenResponse = response
+        .json()
+        .await
+        .map_err(ClaudeError::TokenExchangeDecode)?;
+    log::info!("Exchanged the identity token for a Claude API access token.");
+    Ok(token.access_token)
+}
+
+fn read_identity_token(identity_token: &IdentityToken) -> Result<String, ClaudeError> {
+    let path = match identity_token {
+        IdentityToken::Value(token) => return Ok(token.trim().to_owned()),
+        IdentityToken::File(path) => path,
+    };
+    let token = std::fs::read_to_string(path)
+        .map_err(|source| ClaudeError::IdentityTokenFile {
+            path: path.clone(),
+            source,
+        })?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return Err(ClaudeError::EmptyIdentityTokenFile { path: path.clone() });
+    }
+    Ok(token)
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
@@ -245,20 +376,31 @@ fn backoff_delay(attempt: u32) -> Duration {
 }
 
 async fn read_status_error(response: reqwest::Response) -> ClaudeError {
+    let (status, error_type, message) = read_error_detail(response).await;
+    ClaudeError::Status {
+        status,
+        error_type,
+        message,
+    }
+}
+
+/// The status, error type and message of a failed response, from the Claude API's error body, an
+/// OAuth error body, or the start of the raw body.
+async fn read_error_detail(response: reqwest::Response) -> (StatusCode, String, String) {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    match serde_json::from_str::<ErrorResponse>(&body) {
-        Ok(parsed) => ClaudeError::Status {
-            status,
-            error_type: parsed.error.error_type,
-            message: parsed.error.message,
-        },
-        Err(_) => ClaudeError::Status {
-            status,
-            error_type: "unparsed".to_owned(),
-            message: body.chars().take(ERROR_BODY_PREVIEW_LENGTH).collect(),
-        },
+    if let Ok(parsed) = serde_json::from_str::<ErrorResponse>(&body) {
+        return (status, parsed.error.error_type, parsed.error.message);
     }
+    if let Ok(parsed) = serde_json::from_str::<OAuthErrorResponse>(&body) {
+        return (
+            status,
+            parsed.error,
+            parsed.error_description.unwrap_or_default(),
+        );
+    }
+    let preview = body.chars().take(ERROR_BODY_PREVIEW_LENGTH).collect();
+    (status, "unparsed".to_owned(), preview)
 }
 
 fn read_notes(message: MessagesResponse) -> Result<String, ClaudeError> {
@@ -290,17 +432,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_the_messages_url_from_a_base_url_with_or_without_a_trailing_slash() {
+    fn builds_api_urls_from_a_base_url_with_or_without_a_trailing_slash() {
         let plain = Url::parse("https://api.anthropic.com").unwrap();
         let with_path = Url::parse("http://127.0.0.1:8080/proxy/").unwrap();
 
         assert_eq!(
-            build_messages_url(&plain).unwrap().as_str(),
+            build_api_url(&plain, ["v1", "messages"]).unwrap().as_str(),
             "https://api.anthropic.com/v1/messages"
         );
         assert_eq!(
-            build_messages_url(&with_path).unwrap().as_str(),
-            "http://127.0.0.1:8080/proxy/v1/messages"
+            build_api_url(&with_path, ["v1", "oauth", "token"])
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8080/proxy/v1/oauth/token"
         );
     }
 

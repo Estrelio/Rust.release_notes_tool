@@ -1,4 +1,5 @@
 use crate::claude::ClaudeClient;
+use crate::error_chain::describe_causes;
 use crate::git_log::{self, Commit};
 
 /// Who wrote the notes.
@@ -49,15 +50,4 @@ fn commit_list(commits: &[Commit]) -> ReleaseNotes {
         text: git_log::render_commit_list(commits),
         source: NotesSource::CommitList,
     }
-}
-
-fn describe_causes(error: &dyn std::error::Error) -> String {
-    let mut causes = String::new();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        causes.push_str(": ");
-        causes.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    causes
 }
